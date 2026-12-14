@@ -1,0 +1,59 @@
+name: Teste de coleta SICONFI
+
+on:
+  workflow_dispatch:
+    inputs:
+      municipio:
+        description: 'Município para o teste inicial'
+        required: true
+        default: 'Campos dos Goytacazes'
+        type: string
+      ano:
+        description: 'Exercício a consultar'
+        required: true
+        default: '2025'
+        type: choice
+        options:
+          - '2025'
+          - '2024'
+          - '2023'
+          - '2022'
+          - '2021'
+          - '2020'
+          - '2019'
+
+permissions:
+  contents: read
+
+jobs:
+  coleta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Baixar o repositório
+        uses: actions/checkout@v4
+      - name: Preparar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Instalar dependências
+        run: pip install -r requirements.txt
+      - name: Consultar códigos oficiais no IBGE
+        run: python coletor_siconfi.py --planilha Base_Painel_Fiscal_RJ_ISS_ICMS.xlsx --enriquecer-ibge
+      - name: Testar cadastro municipal
+        run: python coletor_siconfi.py --planilha Base_Painel_Fiscal_RJ_ISS_ICMS_com_codigos_IBGE.xlsx --validar-cadastro
+      - name: Consultar SICONFI (coleta bruta de teste)
+        run: >-
+          python coletor_siconfi.py
+          --planilha Base_Painel_Fiscal_RJ_ISS_ICMS_com_codigos_IBGE.xlsx
+          --config siconfi_config.json
+          --anos "${{ inputs.ano }}"
+          --municipio "${{ inputs.municipio }}"
+      - name: Disponibilizar arquivos coletados
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: teste-siconfi-${{ inputs.municipio }}-${{ inputs.ano }}
+          path: dados_siconfi/
+          if-no-files-found: warn
+          retention-days: 14

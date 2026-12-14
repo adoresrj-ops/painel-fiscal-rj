@@ -1,0 +1,25 @@
+{
+  "max_pages": 30,
+  "reports": [
+    {
+      "name": "RREO_6_BIMESTRE",
+      "endpoint": "rreo",
+      "periodo": 6,
+      "tipo": "RREO",
+      "params": {
+        "an_exercicio": "{ano}",
+        "nr_periodo": "{periodo}",
+        "co_tipo_demonstrativo": "{tipo}",
+        "id_ente": "{codigo_ibge}"
+      }
+    },
+    {
+      "name": "DCA_CONFERENCIA",
+      "endpoint": "dca",
+      "params": {
+        "an_exercicio": "{ano}",
+        "id_ente": "{codigo_ibge}"
+      }
+    }
+  ]
+}
