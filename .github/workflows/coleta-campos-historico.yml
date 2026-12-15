@@ -1,0 +1,47 @@
+name: Coleta histórica - Campos dos Goytacazes
+
+on:
+  workflow_dispatch:
+    inputs:
+      anos:
+        description: 'Exercícios separados por espaço (padrão: 2019 a 2025)'
+        required: true
+        default: '2019 2020 2021 2022 2023 2024 2025'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  coleta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Baixar o repositório
+        uses: actions/checkout@v4
+      - name: Preparar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Instalar dependências
+        run: pip install -r requirements.txt
+      - name: Coletar RREO do 6º bimestre e DCA de Campos (2019-2025)
+        shell: bash
+        run: |
+          YEARS="${{ inputs.anos }}"
+          python coletor_siconfi.py \
+            --planilha Base_Campos_Goytacazes.xlsx \
+            --config siconfi_config.json \
+            --anos $YEARS \
+            --municipio "Campos dos Goytacazes" \
+            --workers 2
+      - name: Extrair e conferir ISS e ICMS
+        run: python extrair_indicadores.py
+      - name: Disponibilizar dados brutos, indicadores e manifesto
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: siconfi-campos-historico-2019-2025
+          path: dados_siconfi/
+          if-no-files-found: warn
+          retention-days: 30
