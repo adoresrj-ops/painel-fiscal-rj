@@ -1,105 +1,122 @@
 #!/usr/bin/env python3
-"""Extrai e confere ISS e cota-parte do ICMS de Campos (IBGE 3301009), 2019-2025.
-Usa o ano do diretório como chave para selecionar os códigos DCA.
-Ausência da rubrica 'Outras Deduções da Receita' é tratada como zero somente
-quando a rubrica não existe no demonstrativo daquele exercício.
-Não identifica versão vigente/retificadora.
+"""Extrai e confere indicadores de ISS e cota-parte do ICMS dos JSON SICONFI.
+
+Não escolhe declaração retificadora/vigente: o SICONFI consultado nesta coleta
+não forneceu metadado suficiente para afirmar isso. Essa condição fica explícita.
 """
-import csv, json
+import csv, json, re
 from pathlib import Path
 from decimal import Decimal
 
-BASE = Path('dados_siconfi') if Path('dados_siconfi/brutos').exists() else Path('.')
-ROOT = BASE / 'brutos'
-OUT = BASE / 'indicadores'
-IBGE = '3301009'
-CENT = Decimal('0.01')
-TOL_RESIDUAL = Decimal('0.10')
-ISS_DCA = {
-    2019: 'RO1.1.1.8.02.3.0', 2020: 'RO1.1.1.8.02.3.0', 2021: 'RO1.1.1.8.02.3.0',
-    2022: 'RO1.1.1.4.51.1.0', 2023: 'RO1.1.1.4.51.1.0', 2024: 'RO1.1.1.4.51.1.0', 2025: 'RO1.1.1.4.51.1.0'
-}
-ICMS_DCA = {
-    2019: 'RO1.7.2.8.01.1.0', 2020: 'RO1.7.2.8.01.1.0', 2021: 'RO1.7.2.8.01.1.0',
-    2022: 'RO1.7.2.1.50.0.0', 2023: 'RO1.7.2.1.50.0.0', 2024: 'RO1.7.2.1.50.0.0', 2025: 'RO1.7.2.1.50.0.0'
-}
+# Aceita tanto a execução dentro do workspace do GitHub Actions (dados_siconfi/brutos)
+# quanto a execução após extrair o ZIP do artifact (brutos/).
+if Path('dados_siconfi/brutos').is_dir():
+    ROOT = Path('dados_siconfi/brutos')
+    OUT = Path('dados_siconfi/indicadores')
+elif Path('brutos').is_dir():
+    ROOT = Path('brutos')
+    OUT = Path('indicadores')
+else:
+    raise SystemExit('Não localizei a pasta brutos nem dados_siconfi/brutos. Execute na raiz do projeto ou do ZIP extraído.')
 
-def read_rows(path):
-    obj = json.loads(path.read_text(encoding='utf-8'))
-    return obj.get('items', []) if isinstance(obj, dict) else obj
+def load_rows(path):
+    obj=json.loads(path.read_text(encoding='utf-8'))
+    return obj.get('items',[]) if isinstance(obj,dict) else (obj if isinstance(obj,list) else [])
 
-def get_value(rows, annex, account, column, optional=False):
-    found = [r for r in rows if r.get('anexo') == annex and r.get('cod_conta') == account and r.get('coluna') == column]
-    if not found and optional:
-        return Decimal('0.00')
-    if len(found) != 1:
-        raise ValueError(f'{annex}/{account}/{column}: esperado 1 registro; encontrados {len(found)}')
-    return Decimal(str(found[0]['valor'])).quantize(CENT)
+def one(rows, annex, account, column):
+    found=[r for r in rows if r.get('anexo')==annex and r.get('cod_conta')==account and r.get('coluna')==column]
+    if len(found)!=1:
+        return None, f'Esperado 1 registro; encontrados {len(found)} para {annex}/{account}/{column}'
+    try: return Decimal(str(found[0]['valor'])).quantize(Decimal('0.01')), ''
+    except Exception: return None, 'Valor ausente ou inválido'
 
-def status(diff):
-    if abs(diff) <= CENT:
-        return 'APROVADA'
-    if abs(diff) <= TOL_RESIDUAL:
-        return 'APROVADA_COM_DIFERENCA_RESIDUAL'
-    return 'DIVERGENTE'
-
-def one_file(folder, year):
-    files = list(folder.glob('*.json'))
-    if len(files) != 1:
-        raise ValueError(f'{year}: esperado exatamente 1 JSON em {folder}; encontrados {len(files)}')
-    return files[0]
+def close(a,b): return a is not None and b is not None and abs(a-b)<=Decimal('0.01')
 
 def main():
+    files=list(ROOT.rglob('*.json'))
+    rreo_files=[p for p in files if 'RREO_6_BIMESTRE' in str(p)]
+    dca_files=[p for p in files if 'DCA_CONFERENCIA' in str(p)]
+    if not rreo_files or not dca_files: raise SystemExit('Não localizei simultaneamente os JSON de RREO e DCA.')
     results=[]
-    for year in range(2019, 2026):
-        rp = one_file(ROOT/'RREO_6_BIMESTRE'/str(year), year)
-        dp = one_file(ROOT/'DCA_CONFERENCIA'/str(year), year)
-        rr, dr = read_rows(rp), read_rows(dp)
-        if not rr or not dr:
-            raise ValueError(f'{year}: demonstrativo sem registros')
-        for label, rows in [('RREO', rr), ('DCA', dr)]:
-            codes = {str(x.get('cod_ibge')) for x in rows if x.get('cod_ibge') is not None}
-            if codes and codes != {IBGE}:
-                raise ValueError(f'{year}: código IBGE inesperado no {label}: {codes}')
-        iss_rreo = get_value(rr,'RREO-Anexo 03','ISSLiquidoExcetoTransferenciasEFUNDEB','TOTAL (ÚLTIMOS 12 MESES)')
-        icms_bruto_rreo = get_value(rr,'RREO-Anexo 03','RREO3CotaParteDoICMS','TOTAL (ÚLTIMOS 12 MESES)')
-        iss_rreo06 = get_value(rr,'RREO-Anexo 06','RREO6ISS','RECEITAS REALIZADAS (a)')
-        icms_liq_rreo06 = get_value(rr,'RREO-Anexo 06','RREO6CotaParteDoICMS','RECEITAS REALIZADAS (a)')
-        iss_code, icms_code = ISS_DCA[year], ICMS_DCA[year]
-        iss_dca_bruto = get_value(dr,'DCA-Anexo I-C',iss_code,'Receitas Brutas Realizadas')
-        iss_dca_ded = get_value(dr,'DCA-Anexo I-C',iss_code,'Outras Deduções da Receita',optional=True)
-        icms_dca_bruto = get_value(dr,'DCA-Anexo I-C',icms_code,'Receitas Brutas Realizadas')
-        icms_dca_fundeb = get_value(dr,'DCA-Anexo I-C',icms_code,'Deduções - FUNDEB')
-        iss_dca_liq = iss_dca_bruto - iss_dca_ded
-        icms_dca_liq = icms_dca_bruto - icms_dca_fundeb
-        diffs = {
-            'ISS_RREO03_menos_RREO06': iss_rreo - iss_rreo06,
-            'ISS_RREO03_menos_DCA_liquido': iss_rreo - iss_dca_liq,
-            'ICMS_bruto_RREO_menos_DCA': icms_bruto_rreo - icms_dca_bruto,
-            'ICMS_liquido_RREO06_menos_DCA': icms_liq_rreo06 - icms_dca_liq,
-        }
-        checks = {k: status(v) for k,v in diffs.items()}
-        results.append({
-            'municipio':'Prefeitura Municipal de Campos dos Goytacazes - RJ','codigo_ibge':IBGE,'exercicio':year,
-            'codigos_DCA_usados':{'ISS':iss_code,'ICMS':icms_code},
-            'valores':{'ISS_liquido_RREO_Anexo03':str(iss_rreo),'ISS_RREO_Anexo06':str(iss_rreo06),
-                'ISS_DCA_bruto':str(iss_dca_bruto),'ISS_DCA_outras_deducoes':str(iss_dca_ded),'ISS_DCA_liquido_calculado':str(iss_dca_liq),
-                'ICMS_bruto_RREO_Anexo03':str(icms_bruto_rreo),'ICMS_DCA_bruto':str(icms_dca_bruto),
-                'ICMS_DCA_deducao_FUNDEB':str(icms_dca_fundeb),'ICMS_apos_FUNDEB_RREO_Anexo06':str(icms_liq_rreo06),
-                'ICMS_apos_FUNDEB_DCA_calculado':str(icms_dca_liq)},
-            'diferencas':{k:str(v) for k,v in diffs.items()},'conferencias':checks,
-            'situacao_declaracao':'NAO_INFERIDA',
-            'observacao':'A coleta não comprova versão vigente/retificadora. Diferenças até R$ 0,10 são sinalizadas como residuais, sem alterar os valores originais.'
-        })
+    # Pareia RREO e DCA pelo exercício E pelo código IBGE, nunca apenas pelo ano.
+    # A comparação somente pelo diretório do exercício misturaria municípios
+    # quando a coleta abranger os 92 municípios do RJ.
+    def identity(rows):
+        if not rows: return None, None
+        first=rows[0]
+        return str(first.get('exercicio','')), str(first.get('cod_ibge',''))
+
+    dca_index={}
+    for dp in dca_files:
+      dr=load_rows(dp)
+      year_dca, ibge_dca=identity(dr)
+      if year_dca and ibge_dca:
+        key=(year_dca, ibge_dca)
+        # Se houver mais de um arquivo do mesmo município/exercício, não
+        # escolhe silenciosamente: registra ambiguidade para tratamento.
+        dca_index.setdefault(key, []).append((dp, dr))
+
+    for rp in rreo_files:
+      rr=load_rows(rp)
+      if not rr: continue
+      year_rreo, ibge_rreo=identity(rr)
+      matches=dca_index.get((year_rreo, ibge_rreo), [])
+      if len(matches) != 1:
+        meta=rr[0]
+        results.append({'municipio':meta.get('instituicao',''),
+          'codigo_ibge':ibge_rreo or '', 'exercicio':year_rreo or '',
+          'valores':{}, 'conferencias':{}, 'erros_extracao':{'pareamento_DCA':
+          f'Esperado exatamente 1 DCA para exercício/código IBGE; encontrados {len(matches)}.'},
+          'situacao_declaracao':'NAO_INFERIDA',
+          'observacao':'Indicadores não consolidados por ausência ou ambiguidade no pareamento RREO/DCA.'})
+        continue
+      dp, dr=matches[0]
+      if not dr: continue
+      meta=rr[0]; mun=meta.get('instituicao',''); year=meta.get('exercicio','')
+      # Plano de contas por exercício: a estrutura mudou a partir de 2022.
+      if int(year) <= 2021:
+        conta_iss='RO1.1.1.8.02.3.0'
+        conta_icms='RO1.7.2.8.01.1.0'
+      else:
+        conta_iss='RO1.1.1.4.51.1.0'
+        conta_icms='RO1.7.2.1.50.0.0'
+      specs={
+        'ISS_liquido_RREO_Anexo03_12_meses':(rr,'RREO-Anexo 03','ISSLiquidoExcetoTransferenciasEFUNDEB','TOTAL (ÚLTIMOS 12 MESES)'),
+        'ICMS_bruto_RREO_Anexo03_12_meses':(rr,'RREO-Anexo 03','RREO3CotaParteDoICMS','TOTAL (ÚLTIMOS 12 MESES)'),
+        'ISS_RREO_Anexo06_realizado':(rr,'RREO-Anexo 06','RREO6ISS','RECEITAS REALIZADAS (a)'),
+        'ICMS_apos_FUNDEB_RREO_Anexo06_realizado':(rr,'RREO-Anexo 06','RREO6CotaParteDoICMS','RECEITAS REALIZADAS (a)'),
+        'ISS_DCA_bruto':(dr,'DCA-Anexo I-C',conta_iss,'Receitas Brutas Realizadas'),
+        'ISS_DCA_outras_deducoes':(dr,'DCA-Anexo I-C',conta_iss,'Outras Deduções da Receita'),
+        'ICMS_DCA_bruto':(dr,'DCA-Anexo I-C',conta_icms,'Receitas Brutas Realizadas'),
+        'ICMS_DCA_deducao_FUNDEB':(dr,'DCA-Anexo I-C',conta_icms,'Deduções - FUNDEB'),
+      }
+      vals={}; errors={}
+      for key,(rows,a,c,col) in specs.items():
+        vals[key],err=one(rows,a,c,col)
+        if err: errors[key]=err
+      if vals.get('ISS_DCA_bruto') is not None:
+        ded=vals.get('ISS_DCA_outras_deducoes')
+        vals['ISS_DCA_liquido_calculado']=(vals['ISS_DCA_bruto']-(ded if ded is not None else Decimal('0.00'))).quantize(Decimal('0.01'))
+        if ded is None: vals['ISS_DCA_sem_registro_outras_deducoes']=True
+      if vals.get('ICMS_DCA_bruto') is not None and vals.get('ICMS_DCA_deducao_FUNDEB') is not None:
+        vals['ICMS_DCA_apos_FUNDEB_calculado']=(vals['ICMS_DCA_bruto']-vals['ICMS_DCA_deducao_FUNDEB']).quantize(Decimal('0.01'))
+      checks={
+        'ISS_RREO03_igual_RREO06':close(vals.get('ISS_liquido_RREO_Anexo03_12_meses'),vals.get('ISS_RREO_Anexo06_realizado')),
+        'ISS_RREO_igual_DCA_liquido':close(vals.get('ISS_liquido_RREO_Anexo03_12_meses'),vals.get('ISS_DCA_liquido_calculado')),
+        'ICMS_RREO03_igual_DCA_bruto':close(vals.get('ICMS_bruto_RREO_Anexo03_12_meses'),vals.get('ICMS_DCA_bruto')),
+        'ICMS_RREO06_igual_DCA_apos_FUNDEB':close(vals.get('ICMS_apos_FUNDEB_RREO_Anexo06_realizado'),vals.get('ICMS_DCA_apos_FUNDEB_calculado')),
+      }
+      results.append({'municipio':mun,'codigo_ibge':meta.get('cod_ibge',''),'exercicio':year,'valores':{k:(str(v) if v is not None else None) for k,v in vals.items()},'conferencias':checks,'erros_extracao':errors,'situacao_declaracao':'NAO_INFERIDA','observacao':'A coleta bruta não comprova que a declaração seja a versão vigente/retificada.'})
+    if not results: raise SystemExit('Não foi possível montar nenhum conjunto RREO/DCA.')
     OUT.mkdir(parents=True,exist_ok=True)
     (OUT/'indicadores_consolidados.json').write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding='utf-8')
     with (OUT/'indicadores_consolidados.csv').open('w',newline='',encoding='utf-8-sig') as f:
-        w=csv.writer(f); w.writerow(['municipio','codigo_ibge','exercicio','indicador','valor','status','situacao_declaracao'])
-        for x in results:
-            for k,v in x['valores'].items(): w.writerow([x['municipio'],IBGE,x['exercicio'],k,v,'EXTRAIDO','NAO_INFERIDA'])
-            for k,v in x['diferencas'].items(): w.writerow([x['municipio'],IBGE,x['exercicio'],'DIF_'+k,v,x['conferencias'][k],'NAO_INFERIDA'])
-    counts={s:sum(1 for x in results for v in x['conferencias'].values() if v==s) for s in ['APROVADA','APROVADA_COM_DIFERENCA_RESIDUAL','DIVERGENTE']}
-    print(json.dumps({'exercicios_processados':len(results),'conferencias':28,'resultado':counts},ensure_ascii=False))
+      w=csv.writer(f); w.writerow(['municipio','codigo_ibge','exercicio','indicador','valor','status_conferencia','situacao_declaracao','observacao'])
+      for x in results:
+        for k,v in x['valores'].items(): w.writerow([x['municipio'],x['codigo_ibge'],x['exercicio'],k,v,'EXTRAIDO',x['situacao_declaracao'],x['observacao']])
+        for k,v in x['conferencias'].items(): w.writerow([x['municipio'],x['codigo_ibge'],x['exercicio'],'CONFERENCIA_'+k,v,'APROVADA' if v else 'DIVERGENTE/INCOMPLETA',x['situacao_declaracao'],x['observacao']])
+        for k,v in x['erros_extracao'].items(): w.writerow([x['municipio'],x['codigo_ibge'],x['exercicio'],'ERRO_'+k,v,'PENDENTE',x['situacao_declaracao'],x['observacao']])
+    print(json.dumps({'conjuntos_processados':len(results),'arquivo_csv':str(OUT/'indicadores_consolidados.csv'),'situacao_declaracao':'NAO_INFERIDA','conferencias':results[0]['conferencias']},ensure_ascii=False,indent=2))
+    # divergência não encerra como falha de transporte, mas fica registrada no CSV.
 
-if __name__=='__main__':
-    main()
+if __name__=='__main__': main()
